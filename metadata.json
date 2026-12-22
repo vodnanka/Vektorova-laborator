@@ -1,0 +1,6 @@
+{
+  "name": "Vektorová laboratoř (SVG)",
+  "description": "Výuková aplikace pro žáky ZŠ a SŠ, která názorně ukazuje princip vektorové grafiky (SVG), obousměrné propojení kreslicího plátna s kódem a srovnání vektoru s rastrem.",
+  "requestFramePermissions": [],
+  "majorCapabilities": []
+}
