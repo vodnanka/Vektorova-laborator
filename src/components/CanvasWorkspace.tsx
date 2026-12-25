@@ -1,18 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
 import {
-  Grid,
-  RotateCcw,
-  Trash2,
-  Undo2,
-  ZoomIn,
-  ZoomOut,
+  Circle,
+  Hexagon,
+  Minus,
+  MousePointer2,
+  Square,
+  Type,
 } from 'lucide-react';
 import { StyleConfig, SvgShape, ToolType } from '../types/svg';
 import {
+  buildRegularPolygonPoints,
   formatNum,
   getNumAttr,
   getShapeBounds,
-  getShapeCzechName,
+  scalePolygonShape,
+  serializePolygonPoints,
   translateShape,
 } from '../utils/svgParser';
 
@@ -21,6 +23,7 @@ interface CanvasWorkspaceProps {
   viewBoxWidth: number;
   viewBoxHeight: number;
   activeTool: ToolType;
+  onSelectTool: (tool: ToolType) => void;
   styleConfig: StyleConfig;
   selectedIndex: number | null;
   onSelectShape: (index: number | null) => void;
@@ -29,10 +32,16 @@ interface CanvasWorkspaceProps {
     options?: { recordHistory?: boolean; selectIndex?: number | null }
   ) => void;
   onCommitHistorySnapshot: () => void;
-  canUndo: boolean;
-  onUndo: () => void;
-  onClearCanvas: () => void;
-  onResetStarter: () => void;
+  zoom: number;
+  showGrid: boolean;
+  snapToGrid: boolean;
+  cursorCoords: { x: number; y: number } | null;
+  onCursorCoordsChange: (coords: { x: number; y: number } | null) => void;
+  customPolyPoints: Array<{ x: number; y: number }>;
+  onCustomPolyPointsChange: React.Dispatch<
+    React.SetStateAction<Array<{ x: number; y: number }>>
+  >;
+  onFinishCustomPolygon: () => void;
 }
 
 type DragInteraction =
@@ -55,47 +64,93 @@ type DragInteraction =
       originShape: SvgShape;
     }
   | {
+      kind: 'resize-polygon';
+      shapeIndex: number;
+      originShape: SvgShape;
+    }
+  | {
       kind: 'resize-line-1' | 'resize-line-2';
       shapeIndex: number;
       originShape: SvgShape;
     }
   | {
       kind: 'draw';
-      tool: 'rect' | 'circle' | 'line';
+      tool: 'rect' | 'circle' | 'line' | 'polygon';
       startX: number;
       startY: number;
       currentX: number;
       currentY: number;
     };
 
-const BASE_STAGE_WIDTH = 480;
-const BASE_STAGE_HEIGHT = 360;
-const ZOOM_STEPS = [100, 150, 200, 300, 400, 600, 800];
+const LEFT_TOOLS: Array<{
+  id: ToolType;
+  label: string;
+  shortcut: string;
+  icon: React.ComponentType<{ className?: string }>;
+}> = [
+  { id: 'select', label: 'Výběr a posun', shortcut: 'V', icon: MousePointer2 },
+  { id: 'rect', label: 'Obdélník', shortcut: 'R', icon: Square },
+  { id: 'circle', label: 'Kruh', shortcut: 'C', icon: Circle },
+  { id: 'polygon', label: 'Mnohoúhelník (Polygon)', shortcut: 'P', icon: Hexagon },
+  { id: 'line', label: 'Čára', shortcut: 'L', icon: Minus },
+  { id: 'text', label: 'Text', shortcut: 'T', icon: Type },
+];
+
+const BASE_STAGE_WIDTH = 560;
+const BASE_STAGE_HEIGHT = 420;
+const SNAP_STEP = 10;
+
+const getShapeAxisGuide = (
+  shape: SvgShape
+): { x: number; y: number; xLabel: string; yLabel: string } | null => {
+  if (shape.type === 'circle' || shape.type === 'ellipse') {
+    const cx = getNumAttr(shape, 'cx', 0);
+    const cy = getNumAttr(shape, 'cy', 0);
+    return { x: cx, y: cy, xLabel: `cx=${formatNum(cx)}`, yLabel: `cy=${formatNum(cy)}` };
+  }
+  if (shape.type === 'rect' || shape.type === 'text') {
+    const x = getNumAttr(shape, 'x', 0);
+    const y = getNumAttr(shape, 'y', 0);
+    return { x, y, xLabel: `x=${formatNum(x)}`, yLabel: `y=${formatNum(y)}` };
+  }
+  if (shape.type === 'line') {
+    const x1 = getNumAttr(shape, 'x1', 0);
+    const y1 = getNumAttr(shape, 'y1', 0);
+    return { x: x1, y: y1, xLabel: `x1=${formatNum(x1)}`, yLabel: `y1=${formatNum(y1)}` };
+  }
+  if (shape.type === 'polygon' || shape.type === 'polyline') {
+    const b = getShapeBounds(shape);
+    return { x: b.x, y: b.y, xLabel: `x=${formatNum(b.x)}`, yLabel: `y=${formatNum(b.y)}` };
+  }
+  return null;
+};
 
 /**
- * Zjednodušený střední panel: kreslicí SVG plátno, mřížka s osami x/y a lupa 100–800 %.
+ * Hlavní pracovní plocha ve stylu Inkscape:
+ * - levá svislá lišta nástrojů (včetně Mnohoúhelníku / Polygonu),
+ * - pravítka X a Y s jemnými dílky a živým ukazatelem kurzoru,
+ * - bílá kreslicí stránka se stínem, mřížkou a vodicími linkami.
  */
 export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   shapes,
   viewBoxWidth,
   viewBoxHeight,
   activeTool,
+  onSelectTool,
   styleConfig,
   selectedIndex,
   onSelectShape,
   onShapesChange,
   onCommitHistorySnapshot,
-  canUndo,
-  onUndo,
-  onClearCanvas,
-  onResetStarter,
+  zoom,
+  showGrid,
+  snapToGrid,
+  cursorCoords,
+  onCursorCoordsChange,
+  customPolyPoints,
+  onCustomPolyPointsChange,
+  onFinishCustomPolygon,
 }) => {
-  const [zoom, setZoom] = useState<number>(100);
-  const [showGrid, setShowGrid] = useState<boolean>(true);
-  const [cursorCoords, setCursorCoords] = useState<{ x: number; y: number } | null>(
-    null
-  );
-  const [confirmClear, setConfirmClear] = useState<boolean>(false);
   const [pendingTextPos, setPendingTextPos] = useState<{ x: number; y: number } | null>(
     null
   );
@@ -113,7 +168,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     }
   }, [pendingTextPos]);
 
-  // Vycentrování plátna při zvětšení lupou
+  // Vycentrování plátna při zvětšení
   useEffect(() => {
     const vp = viewportRef.current;
     if (!vp) return;
@@ -133,8 +188,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
     const stageW = (BASE_STAGE_WIDTH * zoom) / 100;
     const stageH = (BASE_STAGE_HEIGHT * zoom) / 100;
-    const targetPxX = (focusX / viewBoxWidth) * stageW + (showGrid ? 32 : 0);
-    const targetPxY = (focusY / viewBoxHeight) * stageH + (showGrid ? 24 : 0);
+    const targetPxX = (focusX / viewBoxWidth) * stageW + 32;
+    const targetPxY = (focusY / viewBoxHeight) * stageH + 24;
 
     vp.scrollLeft = Math.max(0, targetPxX - vp.clientWidth / 2);
     vp.scrollTop = Math.max(0, targetPxY - vp.clientHeight / 2);
@@ -144,35 +199,43 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const stageWidth = Math.round((BASE_STAGE_WIDTH * zoom) / 100);
   const stageHeight = Math.round((BASE_STAGE_HEIGHT * zoom) / 100);
 
-  const stepZoom = (dir: 'in' | 'out') => {
-    const currentIdx = ZOOM_STEPS.findIndex((z) => z >= zoom);
-    if (dir === 'in') {
-      const nextIdx = Math.min(ZOOM_STEPS.length - 1, (currentIdx === -1 ? 0 : currentIdx) + 1);
-      setZoom(ZOOM_STEPS[nextIdx]);
-    } else {
-      const prevIdx = Math.max(0, (currentIdx === -1 ? ZOOM_STEPS.length - 1 : currentIdx) - 1);
-      setZoom(ZOOM_STEPS[prevIdx]);
-    }
+  const maybeSnap = (val: number, altBypass = false): number => {
+    if (!snapToGrid || altBypass) return Math.round(val);
+    return Math.round(val / SNAP_STEP) * SNAP_STEP;
   };
 
-  /**
-   * Přepočítá souřadnice ukazatele z obrazovky na souřadnice SVG viewBoxu.
-   */
-  const clientToSvgPoint = (clientX: number, clientY: number) => {
+  const clientToSvgPoint = (
+    clientX: number,
+    clientY: number,
+    options?: { applySnap?: boolean; altKey?: boolean }
+  ) => {
     const svgEl = svgRef.current;
     if (!svgEl) return { x: 0, y: 0 };
     const rect = svgEl.getBoundingClientRect();
-    const rawX = ((clientX - rect.left) / rect.width) * viewBoxWidth;
-    const rawY = ((clientY - rect.top) / rect.height) * viewBoxHeight;
-    return {
-      x: Math.round(Math.max(0, Math.min(viewBoxWidth, rawX))),
-      y: Math.round(Math.max(0, Math.min(viewBoxHeight, rawY))),
-    };
+    const rawX = Math.max(
+      0,
+      Math.min(viewBoxWidth, ((clientX - rect.left) / rect.width) * viewBoxWidth)
+    );
+    const rawY = Math.max(
+      0,
+      Math.min(viewBoxHeight, ((clientY - rect.top) / rect.height) * viewBoxHeight)
+    );
+
+    if (options?.applySnap) {
+      return {
+        x: Math.max(0, Math.min(viewBoxWidth, maybeSnap(rawX, options.altKey))),
+        y: Math.max(0, Math.min(viewBoxHeight, maybeSnap(rawY, options.altKey))),
+      };
+    }
+    return { x: Math.round(rawX), y: Math.round(rawY) };
   };
 
   const handlePointerDownCanvas = (e: React.PointerEvent<SVGSVGElement>) => {
     if (e.button !== 0) return;
-    const pt = clientToSvgPoint(e.clientX, e.clientY);
+    const pt = clientToSvgPoint(e.clientX, e.clientY, {
+      applySnap: true,
+      altKey: e.altKey,
+    });
 
     if (activeTool === 'select') {
       if (
@@ -190,6 +253,20 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
+    // Režim vlastního mnohoúhelníku po bodech
+    if (activeTool === 'polygon' && styleConfig.polygonMode === 'custom') {
+      if (customPolyPoints.length >= 3) {
+        const first = customPolyPoints[0];
+        if (Math.hypot(pt.x - first.x, pt.y - first.y) <= 12) {
+          onFinishCustomPolygon();
+          return;
+        }
+      }
+      onCustomPolyPointsChange((prev) => [...prev, pt]);
+      return;
+    }
+
+    // Tažením kreslené tvary: obdélník, kruh, čára, pravidelný mnohoúhelník
     e.currentTarget.setPointerCapture(e.pointerId);
     setDragState({
       kind: 'draw',
@@ -207,7 +284,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   ) => {
     if (activeTool !== 'select') return;
     e.stopPropagation();
-    const pt = clientToSvgPoint(e.clientX, e.clientY);
+    const pt = clientToSvgPoint(e.clientX, e.clientY, { applySnap: false });
     onSelectShape(index);
 
     svgRef.current?.setPointerCapture(e.pointerId);
@@ -223,7 +300,12 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
 
   const handlePointerDownHandle = (
     e: React.PointerEvent<SVGCircleElement>,
-    kind: 'resize-rect' | 'resize-circle' | 'resize-line-1' | 'resize-line-2',
+    kind:
+      | 'resize-rect'
+      | 'resize-circle'
+      | 'resize-polygon'
+      | 'resize-line-1'
+      | 'resize-line-2',
     index: number
   ) => {
     e.stopPropagation();
@@ -237,28 +319,35 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   };
 
   const handlePointerMoveCanvas = (e: React.PointerEvent<SVGSVGElement>) => {
-    const pt = clientToSvgPoint(e.clientX, e.clientY);
-    setCursorCoords(pt);
+    const snappedPt = clientToSvgPoint(e.clientX, e.clientY, {
+      applySnap: true,
+      altKey: e.altKey,
+    });
+    const rawPt = clientToSvgPoint(e.clientX, e.clientY, { applySnap: false });
+    onCursorCoordsChange(snapToGrid && !e.altKey ? snappedPt : rawPt);
 
     if (!dragState) return;
 
     if (dragState.kind === 'draw') {
       setDragState({
         ...dragState,
-        currentX: pt.x,
-        currentY: pt.y,
+        currentX: snappedPt.x,
+        currentY: snappedPt.y,
       });
       return;
     }
 
     if (dragState.kind === 'move') {
-      const dx = pt.x - dragState.startX;
-      const dy = pt.y - dragState.startY;
-      if (!dragState.hasMoved && (Math.abs(dx) > 1 || Math.abs(dy) > 1)) {
+      const rawDx = rawPt.x - dragState.startX;
+      const rawDy = rawPt.y - dragState.startY;
+      const dx = maybeSnap(rawDx, e.altKey);
+      const dy = maybeSnap(rawDy, e.altKey);
+
+      if (!dragState.hasMoved && (Math.abs(rawDx) > 2 || Math.abs(rawDy) > 2)) {
         onCommitHistorySnapshot();
         setDragState({ ...dragState, hasMoved: true });
       }
-      if (Math.abs(dx) > 0 || Math.abs(dy) > 0) {
+      if (dx !== 0 || dy !== 0) {
         const moved = translateShape(dragState.originShape, dx, dy);
         onShapesChange(
           shapes.map((s, idx) => (idx === dragState.shapeIndex ? moved : s)),
@@ -271,8 +360,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (dragState.kind === 'resize-rect') {
       const x = getNumAttr(dragState.originShape, 'x', 0);
       const y = getNumAttr(dragState.originShape, 'y', 0);
-      const newW = Math.max(6, pt.x - x);
-      const newH = Math.max(6, pt.y - y);
+      const newW = Math.max(snapToGrid && !e.altKey ? 10 : 6, snappedPt.x - x);
+      const newH = Math.max(snapToGrid && !e.altKey ? 10 : 6, snappedPt.y - y);
       const resized: SvgShape = {
         ...dragState.originShape,
         attrs: {
@@ -291,7 +380,8 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
     if (dragState.kind === 'resize-circle') {
       const cx = getNumAttr(dragState.originShape, 'cx', 0);
       const cy = getNumAttr(dragState.originShape, 'cy', 0);
-      const r = Math.max(4, Math.hypot(pt.x - cx, pt.y - cy));
+      const dist = Math.hypot(rawPt.x - cx, rawPt.y - cy);
+      const r = Math.max(snapToGrid && !e.altKey ? 10 : 4, maybeSnap(dist, e.altKey));
       const resized: SvgShape = {
         ...dragState.originShape,
         attrs: {
@@ -306,14 +396,26 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       return;
     }
 
+    if (dragState.kind === 'resize-polygon') {
+      const b = getShapeBounds(dragState.originShape);
+      const newW = Math.max(12, snappedPt.x - b.x);
+      const newH = Math.max(12, snappedPt.y - b.y);
+      const scaled = scalePolygonShape(dragState.originShape, newW, newH);
+      onShapesChange(
+        shapes.map((s, idx) => (idx === dragState.shapeIndex ? scaled : s)),
+        { recordHistory: false }
+      );
+      return;
+    }
+
     if (dragState.kind === 'resize-line-1' || dragState.kind === 'resize-line-2') {
       const nextAttrs = { ...dragState.originShape.attrs };
       if (dragState.kind === 'resize-line-1') {
-        nextAttrs.x1 = formatNum(pt.x);
-        nextAttrs.y1 = formatNum(pt.y);
+        nextAttrs.x1 = formatNum(snappedPt.x);
+        nextAttrs.y1 = formatNum(snappedPt.y);
       } else {
-        nextAttrs.x2 = formatNum(pt.x);
-        nextAttrs.y2 = formatNum(pt.y);
+        nextAttrs.x2 = formatNum(snappedPt.x);
+        nextAttrs.y2 = formatNum(snappedPt.y);
       }
       const resized: SvgShape = {
         ...dragState.originShape,
@@ -345,10 +447,10 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       if (tool === 'rect') {
         const w = Math.abs(currentX - startX);
         const h = Math.abs(currentY - startY);
-        const finalW = w < 4 && h < 4 ? 60 : Math.max(8, w);
-        const finalH = w < 4 && h < 4 ? 40 : Math.max(8, h);
-        const x = w < 4 && h < 4 ? startX : Math.min(startX, currentX);
-        const y = w < 4 && h < 4 ? startY : Math.min(startY, currentY);
+        const finalW = w < 6 && h < 6 ? 60 : Math.max(10, w);
+        const finalH = w < 6 && h < 6 ? 40 : Math.max(10, h);
+        const x = w < 6 && h < 6 ? startX : Math.min(startX, currentX);
+        const y = w < 6 && h < 6 ? startY : Math.min(startY, currentY);
 
         newShape = {
           id: `rect-${Date.now()}`,
@@ -368,7 +470,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
         };
       } else if (tool === 'circle') {
         const dist = Math.hypot(currentX - startX, currentY - startY);
-        const r = dist < 4 ? 28 : Math.max(6, Math.round(dist));
+        const r = dist < 6 ? 30 : Math.max(10, maybeSnap(dist, e.altKey));
         newShape = {
           id: `circle-${Date.now()}`,
           type: 'circle',
@@ -384,10 +486,34 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
           lineIndex: shapes.length + 1,
           endLineIndex: shapes.length + 1,
         };
+      } else if (tool === 'polygon') {
+        const dist = Math.hypot(currentX - startX, currentY - startY);
+        const r = dist < 6 ? 35 : Math.max(12, maybeSnap(dist, e.altKey));
+        const angle =
+          dist < 6 ? -Math.PI / 2 : Math.atan2(currentY - startY, currentX - startX);
+        newShape = {
+          id: `polygon-${Date.now()}`,
+          type: 'polygon',
+          attrs: {
+            points: buildRegularPolygonPoints(
+              startX,
+              startY,
+              r,
+              styleConfig.polygonSides,
+              angle
+            ),
+            fill: fillAttr,
+            ...(styleConfig.strokeEnabled
+              ? { stroke: strokeAttr, 'stroke-width': strokeW }
+              : {}),
+          },
+          lineIndex: shapes.length + 1,
+          endLineIndex: shapes.length + 1,
+        };
       } else if (tool === 'line') {
         const dist = Math.hypot(currentX - startX, currentY - startY);
-        const x2 = dist < 4 ? Math.min(viewBoxWidth - 10, startX + 80) : currentX;
-        const y2 = dist < 4 ? startY : currentY;
+        const x2 = dist < 6 ? Math.min(viewBoxWidth - 10, startX + 80) : currentX;
+        const y2 = dist < 6 ? startY : currentY;
         newShape = {
           id: `line-${Date.now()}`,
           type: 'line',
@@ -425,7 +551,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       type: 'text',
       attrs: {
         x: formatNum(pendingTextPos.x),
-        y: formatNum(Math.max(16, pendingTextPos.y)),
+        y: formatNum(Math.max(20, pendingTextPos.y)),
         fill: styleConfig.fillEnabled ? styleConfig.fill : '#0f172a',
         'font-size': String(styleConfig.fontSize),
       },
@@ -444,6 +570,7 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
   const selectedShape =
     selectedIndex !== null && shapes[selectedIndex] ? shapes[selectedIndex] : null;
   const selectedBounds = selectedShape ? getShapeBounds(selectedShape) : null;
+  const axisGuide = selectedShape ? getShapeAxisGuide(selectedShape) : null;
 
   const xTicks: number[] = [];
   for (let x = 0; x <= viewBoxWidth; x += 50) xTicks.push(x);
@@ -458,162 +585,88 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
       : 'cursor-crosshair';
 
   return (
-    <section
-      aria-label="Kreslicí plátno"
-      className="no-print bg-white border border-slate-200 rounded-xl shadow-xs flex flex-col overflow-hidden"
-    >
-      {/* Jediná přehledná lišta nad plátnem */}
-      <div className="px-4 py-2.5 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2">
-        {/* Lupa + Mřížka */}
-        <div className="flex items-center gap-2">
-          <div className="inline-flex items-center border border-slate-200 rounded-lg overflow-hidden bg-slate-50">
-            <button
-              type="button"
-              onClick={() => stepZoom('out')}
-              disabled={zoom <= 100}
-              aria-label="Oddálit"
-              className="p-1.5 text-slate-600 hover:bg-slate-100 disabled:opacity-35 transition-colors"
-            >
-              <ZoomOut className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-            <button
-              type="button"
-              onClick={() => setZoom(100)}
-              title="Obnovit 100 %"
-              className="px-2 py-1 text-xs font-mono font-semibold text-slate-800 tabular-nums hover:bg-slate-100 min-w-[54px] text-center"
-            >
-              {zoom} %
-            </button>
-            <button
-              type="button"
-              onClick={() => stepZoom('in')}
-              disabled={zoom >= 800}
-              aria-label="Přiblížit"
-              className="p-1.5 text-slate-600 hover:bg-slate-100 disabled:opacity-35 transition-colors"
-            >
-              <ZoomIn className="w-3.5 h-3.5" aria-hidden="true" />
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={() => setShowGrid((g) => !g)}
-            aria-pressed={showGrid}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
-              showGrid
-                ? 'bg-slate-900 text-white border-slate-900'
-                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-50'
-            }`}
-          >
-            <Grid className="w-3.5 h-3.5" aria-hidden="true" />
-            Mřížka
-          </button>
-        </div>
-
-        {/* Akce: Zpět, Vymazat, Výchozí */}
-        <div className="flex items-center gap-1.5 text-xs">
-          <button
-            type="button"
-            onClick={onUndo}
-            disabled={!canUndo}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-35 font-medium transition-colors whitespace-nowrap"
-          >
-            <Undo2 className="w-3.5 h-3.5" aria-hidden="true" />
-            Zpět
-          </button>
-
-          {!confirmClear ? (
-            <button
-              type="button"
-              onClick={() => setConfirmClear(true)}
-              disabled={shapes.length === 0}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-slate-600 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-35 font-medium transition-colors whitespace-nowrap"
-            >
-              <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
-              Vymazat
-            </button>
-          ) : (
-            <div className="inline-flex items-center gap-1.5 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1">
-              <span className="text-rose-800 font-medium">Smazat vše?</span>
-              <button
-                type="button"
-                onClick={() => {
-                  onClearCanvas();
-                  setConfirmClear(false);
-                }}
-                className="px-2 py-0.5 bg-rose-600 text-white rounded font-semibold hover:bg-rose-700"
-              >
-                Ano
-              </button>
-              <button
-                type="button"
-                onClick={() => setConfirmClear(false)}
-                className="px-2 py-0.5 bg-white text-slate-700 border border-slate-200 rounded hover:bg-slate-50"
-              >
-                Ne
-              </button>
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={onResetStarter}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-slate-600 hover:bg-slate-100 hover:text-slate-900 font-medium transition-colors whitespace-nowrap"
-          >
-            <RotateCcw className="w-3.5 h-3.5" aria-hidden="true" />
-            Výchozí
-          </button>
-        </div>
-      </div>
-
-      {/* Inline formulář pro vložení textu */}
-      {pendingTextPos && (
-        <form
-          onSubmit={handleConfirmPendingText}
-          className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center gap-2 text-xs"
-        >
-          <span className="font-medium text-slate-700">
-            Text na <span className="font-mono">({pendingTextPos.x}, {pendingTextPos.y})</span>:
-          </span>
-          <input
-            ref={textInputRef}
-            type="text"
-            value={pendingTextValue}
-            onChange={(e) => setPendingTextValue(e.target.value)}
-            className="px-2.5 py-1 text-sm bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-sky-500 min-w-[160px]"
-            placeholder="Text..."
-          />
-          <button
-            type="submit"
-            className="px-3 py-1 bg-sky-600 text-white font-semibold rounded-md hover:bg-sky-700"
-          >
-            Vložit
-          </button>
-          <button
-            type="button"
-            onClick={() => setPendingTextPos(null)}
-            className="px-2.5 py-1 bg-white text-slate-600 border border-slate-200 rounded-md hover:bg-slate-100"
-          >
-            Zrušit
-          </button>
-        </form>
-      )}
-
-      {/* Hlavní plocha plátna */}
-      <div
-        ref={viewportRef}
-        className="relative flex-1 bg-slate-100/80 overflow-auto p-5 flex items-center justify-center min-h-[430px] max-h-[640px]"
-        onPointerLeave={() => setCursorCoords(null)}
+    <div className="no-print flex flex-1 min-w-0 min-h-0 overflow-hidden bg-slate-200/70">
+      {/* Levá svislá lišta nástrojů (ikonický Inkscape sloupec) */}
+      <aside
+        aria-label="Nástroje kreslení"
+        className="w-12 shrink-0 bg-slate-100 border-r border-slate-300 py-2 flex flex-col items-center gap-1 select-none"
       >
-        <div className="inline-flex flex-col items-start shrink-0">
-          {/* Osa X */}
-          {showGrid && (
+        {LEFT_TOOLS.map((tool) => {
+          const Icon = tool.icon;
+          const isActive = activeTool === tool.id;
+          return (
+            <button
+              key={tool.id}
+              type="button"
+              onClick={() => onSelectTool(tool.id)}
+              aria-pressed={isActive}
+              aria-label={`${tool.label} (${tool.shortcut})`}
+              title={`${tool.label} (${tool.shortcut})`}
+              className={`w-9 h-9 rounded-md flex items-center justify-center transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-sky-500 ${
+                isActive
+                  ? 'bg-sky-600 text-white shadow-xs'
+                  : 'text-slate-700 hover:bg-slate-200/80 hover:text-slate-900'
+              }`}
+            >
+              <Icon className="w-[18px] h-[18px]" aria-hidden="true" />
+            </button>
+          );
+        })}
+      </aside>
+
+      {/* Centrální plocha plátna + pravítka */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
+        {/* Inline formulář pro vložení textu */}
+        {pendingTextPos && (
+          <form
+            onSubmit={handleConfirmPendingText}
+            className="px-4 py-2 bg-sky-50 border-b border-sky-200 flex flex-wrap items-center gap-2 text-xs shrink-0"
+          >
+            <span className="font-medium text-slate-700">
+              Text na{' '}
+              <span className="font-mono">
+                ({pendingTextPos.x}, {pendingTextPos.y})
+              </span>
+              :
+            </span>
+            <input
+              ref={textInputRef}
+              type="text"
+              value={pendingTextValue}
+              onChange={(e) => setPendingTextValue(e.target.value)}
+              className="px-2.5 py-1 text-xs bg-white border border-slate-300 rounded focus:outline-none focus:ring-2 focus:ring-sky-500 min-w-[160px]"
+              placeholder="Text..."
+            />
+            <button
+              type="submit"
+              className="px-2.5 py-1 bg-sky-600 text-white font-semibold rounded hover:bg-sky-700"
+            >
+              Vložit
+            </button>
+            <button
+              type="button"
+              onClick={() => setPendingTextPos(null)}
+              className="px-2 py-1 bg-white text-slate-600 border border-slate-300 rounded hover:bg-slate-100"
+            >
+              Zrušit
+            </button>
+          </form>
+        )}
+
+        {/* Posuvná plocha se stránkou a pravítky */}
+        <div
+          ref={viewportRef}
+          className="relative flex-1 overflow-auto p-6 flex items-center justify-center"
+          onPointerLeave={() => onCursorCoordsChange(null)}
+        >
+          <div className="inline-flex flex-col items-start shrink-0">
+            {/* Horní pravítko X (Inkscape styl) */}
             <div className="flex items-end">
-              <div className="w-8 h-5 flex items-center justify-center font-mono text-[10px] text-slate-400 select-none">
-                0
+              <div className="w-7 h-5 bg-slate-100 border-t border-l border-r border-slate-300 flex items-center justify-center font-mono text-[9px] text-slate-500 select-none">
+                px
               </div>
               <div
-                className="relative h-5 select-none"
+                className="relative h-5 bg-slate-100 border-t border-r border-slate-300 select-none"
                 style={{ width: `${stageWidth}px` }}
               >
                 {xTicks.map((x) => {
@@ -632,22 +685,43 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                             : 'translateX(-50%)',
                       }}
                     >
-                      <span className="font-mono text-[10px] text-slate-400 tabular-nums leading-none mb-0.5">
+                      <span className="font-mono text-[9px] text-slate-500 tabular-nums leading-none mb-0.5">
                         {x}
                       </span>
-                      <span className="w-px h-1 bg-slate-300" />
+                      <span className="w-px h-1.5 bg-slate-400" />
                     </div>
                   );
                 })}
+
+                {/* Živá ryska kurzoru na pravítku X */}
+                {cursorCoords && (
+                  <span
+                    className="absolute bottom-0 w-px h-full bg-sky-500/80 pointer-events-none"
+                    style={{ left: `${(cursorCoords.x / viewBoxWidth) * 100}%` }}
+                  />
+                )}
+
+                {/* Živý popisek X vybraného tvaru */}
+                {axisGuide && axisGuide.x >= 0 && axisGuide.x <= viewBoxWidth && (
+                  <div
+                    className="absolute -top-0.5 z-10 pointer-events-none"
+                    style={{
+                      left: `${(axisGuide.x / viewBoxWidth) * 100}%`,
+                      transform: 'translateX(-50%)',
+                    }}
+                  >
+                    <span className="px-1 py-0.5 rounded-xs bg-sky-600 text-white font-mono text-[9px] font-semibold tabular-nums leading-none whitespace-nowrap">
+                      {axisGuide.xLabel}
+                    </span>
+                  </div>
+                )}
               </div>
             </div>
-          )}
 
-          <div className="flex items-start">
-            {/* Osa Y */}
-            {showGrid && (
+            <div className="flex items-start">
+              {/* Levé pravítko Y (Inkscape styl) */}
               <div
-                className="relative w-8 select-none shrink-0"
+                className="relative w-7 bg-slate-100 border-l border-b border-r border-slate-300 select-none shrink-0"
                 style={{ height: `${stageHeight}px` }}
               >
                 {yTicks.map((y) => {
@@ -666,367 +740,505 @@ export const CanvasWorkspace: React.FC<CanvasWorkspaceProps> = ({
                             : 'translateY(-50%)',
                       }}
                     >
-                      <span className="font-mono text-[10px] text-slate-400 tabular-nums leading-none">
+                      <span className="font-mono text-[9px] text-slate-500 tabular-nums leading-none">
                         {y}
                       </span>
-                      <span className="h-px w-1 bg-slate-300" />
+                      <span className="h-px w-1.5 bg-slate-400" />
                     </div>
                   );
                 })}
-              </div>
-            )}
 
-            {/* SVG plátno */}
-            <div
-              className="relative bg-white border border-slate-300 shadow-xs shrink-0 overflow-hidden select-none rounded-xs"
-              style={{ width: `${stageWidth}px`, height: `${stageHeight}px` }}
-            >
-              <svg
-                ref={svgRef}
-                width={stageWidth}
-                height={stageHeight}
-                viewBox={`0 0 ${viewBoxWidth} ${viewBoxHeight}`}
-                className={`block ${cursorClass}`}
-                onPointerDown={handlePointerDownCanvas}
-                onPointerMove={handlePointerMoveCanvas}
-                onPointerUp={handlePointerUpCanvas}
-              >
-                <rect
-                  x="0"
-                  y="0"
-                  width={viewBoxWidth}
-                  height={viewBoxHeight}
-                  fill="#ffffff"
-                  data-canvas-bg="true"
-                />
-
-                {showGrid && (
-                  <g pointerEvents="none">
-                    <defs>
-                      <pattern
-                        id="minor-grid"
-                        width="20"
-                        height="20"
-                        patternUnits="userSpaceOnUse"
-                      >
-                        <path
-                          d="M 20 0 L 0 0 0 20"
-                          fill="none"
-                          stroke="#f1f5f9"
-                          strokeWidth="1"
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      </pattern>
-                      <pattern
-                        id="major-grid"
-                        width="50"
-                        height="50"
-                        patternUnits="userSpaceOnUse"
-                      >
-                        <rect width="50" height="50" fill="url(#minor-grid)" />
-                        <path
-                          d="M 50 0 L 0 0 0 50"
-                          fill="none"
-                          stroke="#e2e8f0"
-                          strokeWidth="1"
-                          vectorEffect="non-scaling-stroke"
-                        />
-                      </pattern>
-                    </defs>
-                    <rect
-                      x="0"
-                      y="0"
-                      width={viewBoxWidth}
-                      height={viewBoxHeight}
-                      fill="url(#major-grid)"
-                    />
-                  </g>
+                {/* Živá ryska kurzoru na pravítku Y */}
+                {cursorCoords && (
+                  <span
+                    className="absolute right-0 h-px w-full bg-sky-500/80 pointer-events-none"
+                    style={{ top: `${(cursorCoords.y / viewBoxHeight) * 100}%` }}
+                  />
                 )}
 
-                {shapes.map((shape, index) => {
-                  const isInteractive = activeTool === 'select';
-                  const commonHandlers = {
-                    onPointerDown: (e: React.PointerEvent<SVGElement>) =>
-                      handlePointerDownShape(e, index),
-                    style: {
-                      cursor: isInteractive ? 'move' : undefined,
-                    },
-                  };
+                {/* Živý popisek Y vybraného tvaru */}
+                {axisGuide && axisGuide.y >= 0 && axisGuide.y <= viewBoxHeight && (
+                  <div
+                    className="absolute right-0 z-10 pointer-events-none"
+                    style={{
+                      top: `${(axisGuide.y / viewBoxHeight) * 100}%`,
+                      transform: 'translateY(-50%)',
+                    }}
+                  >
+                    <span className="px-1 py-0.5 rounded-xs bg-sky-600 text-white font-mono text-[9px] font-semibold tabular-nums leading-none whitespace-nowrap">
+                      {axisGuide.yLabel}
+                    </span>
+                  </div>
+                )}
+              </div>
 
-                  const commonAttrs = {
-                    fill: shape.attrs.fill,
-                    stroke: shape.attrs.stroke,
-                    strokeWidth: shape.attrs['stroke-width'],
-                    strokeLinecap: shape.attrs['stroke-linecap'] as
-                      | 'butt'
-                      | 'round'
-                      | 'square'
-                      | undefined,
-                    strokeDasharray: shape.attrs['stroke-dasharray'],
-                    opacity: shape.attrs.opacity,
-                  };
+              {/* Bílá stránka dokumentu s jemným Inkscape stínem */}
+              <div
+                className="relative bg-white border border-slate-400 shadow-[3px_3px_0_rgba(15,23,42,0.12)] shrink-0 overflow-hidden select-none"
+                style={{ width: `${stageWidth}px`, height: `${stageHeight}px` }}
+              >
+                <svg
+                  ref={svgRef}
+                  width={stageWidth}
+                  height={stageHeight}
+                  viewBox={`0 0 ${viewBoxWidth} ${viewBoxHeight}`}
+                  className={`block ${cursorClass}`}
+                  onPointerDown={handlePointerDownCanvas}
+                  onPointerMove={handlePointerMoveCanvas}
+                  onPointerUp={handlePointerUpCanvas}
+                  onDoubleClick={() => {
+                    if (
+                      activeTool === 'polygon' &&
+                      styleConfig.polygonMode === 'custom' &&
+                      customPolyPoints.length >= 3
+                    ) {
+                      onFinishCustomPolygon();
+                    }
+                  }}
+                >
+                  <rect
+                    x="0"
+                    y="0"
+                    width={viewBoxWidth}
+                    height={viewBoxHeight}
+                    fill="#ffffff"
+                    data-canvas-bg="true"
+                  />
 
-                  if (shape.type === 'rect') {
-                    return (
+                  {/* Souřadnicová mřížka */}
+                  {showGrid && (
+                    <g pointerEvents="none">
+                      <defs>
+                        <pattern
+                          id="minor-grid"
+                          width="10"
+                          height="10"
+                          patternUnits="userSpaceOnUse"
+                        >
+                          <path
+                            d="M 10 0 L 0 0 0 10"
+                            fill="none"
+                            stroke="#f1f5f9"
+                            strokeWidth="1"
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        </pattern>
+                        <pattern
+                          id="major-grid"
+                          width="50"
+                          height="50"
+                          patternUnits="userSpaceOnUse"
+                        >
+                          <rect width="50" height="50" fill="url(#minor-grid)" />
+                          <path
+                            d="M 50 0 L 0 0 0 50"
+                            fill="none"
+                            stroke="#e2e8f0"
+                            strokeWidth="1"
+                            vectorEffect="non-scaling-stroke"
+                          />
+                        </pattern>
+                      </defs>
                       <rect
-                        key={shape.id}
-                        x={shape.attrs.x || '0'}
-                        y={shape.attrs.y || '0'}
-                        width={shape.attrs.width || '0'}
-                        height={shape.attrs.height || '0'}
-                        rx={shape.attrs.rx}
-                        ry={shape.attrs.ry}
-                        {...commonAttrs}
-                        {...commonHandlers}
+                        x="0"
+                        y="0"
+                        width={viewBoxWidth}
+                        height={viewBoxHeight}
+                        fill="url(#major-grid)"
                       />
-                    );
-                  }
-                  if (shape.type === 'circle') {
-                    return (
-                      <circle
-                        key={shape.id}
-                        cx={shape.attrs.cx || '0'}
-                        cy={shape.attrs.cy || '0'}
-                        r={shape.attrs.r || '0'}
-                        {...commonAttrs}
-                        {...commonHandlers}
-                      />
-                    );
-                  }
-                  if (shape.type === 'ellipse') {
-                    return (
-                      <ellipse
-                        key={shape.id}
-                        cx={shape.attrs.cx || '0'}
-                        cy={shape.attrs.cy || '0'}
-                        rx={shape.attrs.rx || '0'}
-                        ry={shape.attrs.ry || '0'}
-                        {...commonAttrs}
-                        {...commonHandlers}
-                      />
-                    );
-                  }
-                  if (shape.type === 'line') {
-                    return (
-                      <g key={shape.id}>
-                        <line
-                          x1={shape.attrs.x1 || '0'}
-                          y1={shape.attrs.y1 || '0'}
-                          x2={shape.attrs.x2 || '0'}
-                          y2={shape.attrs.y2 || '0'}
-                          stroke="transparent"
-                          strokeWidth="12"
+                    </g>
+                  )}
+
+                  {/* Všechny SVG tvary */}
+                  {shapes.map((shape, index) => {
+                    const isInteractive = activeTool === 'select';
+                    const commonHandlers = {
+                      onPointerDown: (e: React.PointerEvent<SVGElement>) =>
+                        handlePointerDownShape(e, index),
+                      style: {
+                        cursor: isInteractive ? 'move' : undefined,
+                      },
+                    };
+
+                    const commonAttrs = {
+                      fill: shape.attrs.fill,
+                      stroke: shape.attrs.stroke,
+                      strokeWidth: shape.attrs['stroke-width'],
+                      strokeLinecap: shape.attrs['stroke-linecap'] as
+                        | 'butt'
+                        | 'round'
+                        | 'square'
+                        | undefined,
+                      strokeDasharray: shape.attrs['stroke-dasharray'],
+                      opacity: shape.attrs.opacity,
+                    };
+
+                    if (shape.type === 'rect') {
+                      return (
+                        <rect
+                          key={shape.id}
+                          x={shape.attrs.x || '0'}
+                          y={shape.attrs.y || '0'}
+                          width={shape.attrs.width || '0'}
+                          height={shape.attrs.height || '0'}
+                          rx={shape.attrs.rx}
+                          ry={shape.attrs.ry}
+                          {...commonAttrs}
                           {...commonHandlers}
                         />
-                        <line
-                          x1={shape.attrs.x1 || '0'}
-                          y1={shape.attrs.y1 || '0'}
-                          x2={shape.attrs.x2 || '0'}
-                          y2={shape.attrs.y2 || '0'}
-                          pointerEvents="none"
+                      );
+                    }
+                    if (shape.type === 'circle') {
+                      return (
+                        <circle
+                          key={shape.id}
+                          cx={shape.attrs.cx || '0'}
+                          cy={shape.attrs.cy || '0'}
+                          r={shape.attrs.r || '0'}
                           {...commonAttrs}
+                          {...commonHandlers}
                         />
-                      </g>
-                    );
-                  }
-                  if (shape.type === 'text') {
-                    return (
-                      <text
-                        key={shape.id}
-                        x={shape.attrs.x || '0'}
-                        y={shape.attrs.y || '20'}
-                        fontSize={shape.attrs['font-size'] || '18'}
-                        fontWeight={shape.attrs['font-weight'] || '600'}
-                        textAnchor={
-                          shape.attrs['text-anchor'] as
-                            | 'start'
-                            | 'middle'
-                            | 'end'
-                            | undefined
-                        }
-                        {...commonAttrs}
-                        {...commonHandlers}
-                      >
-                        {shape.textContent}
-                      </text>
-                    );
-                  }
-                  if (shape.type === 'polygon') {
-                    return (
-                      <polygon
-                        key={shape.id}
-                        points={shape.attrs.points || ''}
-                        {...commonAttrs}
-                        {...commonHandlers}
-                      />
-                    );
-                  }
-                  if (shape.type === 'polyline') {
-                    return (
-                      <polyline
-                        key={shape.id}
-                        points={shape.attrs.points || ''}
-                        {...commonAttrs}
-                        {...commonHandlers}
-                      />
-                    );
-                  }
-                  if (shape.type === 'path') {
-                    return (
-                      <path
-                        key={shape.id}
-                        d={shape.attrs.d || ''}
-                        {...commonAttrs}
-                        {...commonHandlers}
-                      />
-                    );
-                  }
-                  return null;
-                })}
+                      );
+                    }
+                    if (shape.type === 'ellipse') {
+                      return (
+                        <ellipse
+                          key={shape.id}
+                          cx={shape.attrs.cx || '0'}
+                          cy={shape.attrs.cy || '0'}
+                          rx={shape.attrs.rx || '0'}
+                          ry={shape.attrs.ry || '0'}
+                          {...commonAttrs}
+                          {...commonHandlers}
+                        />
+                      );
+                    }
+                    if (shape.type === 'line') {
+                      return (
+                        <g key={shape.id}>
+                          <line
+                            x1={shape.attrs.x1 || '0'}
+                            y1={shape.attrs.y1 || '0'}
+                            x2={shape.attrs.x2 || '0'}
+                            y2={shape.attrs.y2 || '0'}
+                            stroke="transparent"
+                            strokeWidth="12"
+                            {...commonHandlers}
+                          />
+                          <line
+                            x1={shape.attrs.x1 || '0'}
+                            y1={shape.attrs.y1 || '0'}
+                            x2={shape.attrs.x2 || '0'}
+                            y2={shape.attrs.y2 || '0'}
+                            pointerEvents="none"
+                            {...commonAttrs}
+                          />
+                        </g>
+                      );
+                    }
+                    if (shape.type === 'text') {
+                      return (
+                        <text
+                          key={shape.id}
+                          x={shape.attrs.x || '0'}
+                          y={shape.attrs.y || '20'}
+                          fontSize={shape.attrs['font-size'] || '18'}
+                          fontWeight={shape.attrs['font-weight'] || '600'}
+                          textAnchor={
+                            shape.attrs['text-anchor'] as
+                              | 'start'
+                              | 'middle'
+                              | 'end'
+                              | undefined
+                          }
+                          {...commonAttrs}
+                          {...commonHandlers}
+                        >
+                          {shape.textContent}
+                        </text>
+                      );
+                    }
+                    if (shape.type === 'polygon') {
+                      return (
+                        <polygon
+                          key={shape.id}
+                          points={shape.attrs.points || ''}
+                          {...commonAttrs}
+                          {...commonHandlers}
+                        />
+                      );
+                    }
+                    if (shape.type === 'polyline') {
+                      return (
+                        <polyline
+                          key={shape.id}
+                          points={shape.attrs.points || ''}
+                          {...commonAttrs}
+                          {...commonHandlers}
+                        />
+                      );
+                    }
+                    if (shape.type === 'path') {
+                      return (
+                        <path
+                          key={shape.id}
+                          d={shape.attrs.d || ''}
+                          {...commonAttrs}
+                          {...commonHandlers}
+                        />
+                      );
+                    }
+                    return null;
+                  })}
 
-                {/* Živý náhled kresleného tvaru */}
-                {dragState?.kind === 'draw' && (
-                  <g pointerEvents="none" opacity={0.75}>
-                    {dragState.tool === 'rect' && (
-                      <rect
-                        x={Math.min(dragState.startX, dragState.currentX)}
-                        y={Math.min(dragState.startY, dragState.currentY)}
-                        width={Math.abs(dragState.currentX - dragState.startX)}
-                        height={Math.abs(dragState.currentY - dragState.startY)}
-                        fill={styleConfig.fillEnabled ? styleConfig.fill : 'none'}
-                        stroke={styleConfig.strokeEnabled ? styleConfig.stroke : '#0284c7'}
-                        strokeWidth={Math.max(1, styleConfig.strokeWidth)}
-                        strokeDasharray="4 3"
-                      />
-                    )}
-                    {dragState.tool === 'circle' && (
-                      <circle
-                        cx={dragState.startX}
-                        cy={dragState.startY}
-                        r={Math.hypot(
-                          dragState.currentX - dragState.startX,
-                          dragState.currentY - dragState.startY
-                        )}
-                        fill={styleConfig.fillEnabled ? styleConfig.fill : 'none'}
-                        stroke={styleConfig.strokeEnabled ? styleConfig.stroke : '#0284c7'}
-                        strokeWidth={Math.max(1, styleConfig.strokeWidth)}
-                        strokeDasharray="4 3"
-                      />
-                    )}
-                    {dragState.tool === 'line' && (
+                  {/* Vodicí linky k osám X a Y pro vybraný tvar */}
+                  {axisGuide && (
+                    <g pointerEvents="none">
                       <line
-                        x1={dragState.startX}
-                        y1={dragState.startY}
-                        x2={dragState.currentX}
-                        y2={dragState.currentY}
-                        stroke={styleConfig.strokeEnabled ? styleConfig.stroke : styleConfig.fill}
-                        strokeWidth={Math.max(2, styleConfig.strokeWidth)}
+                        x1={axisGuide.x}
+                        y1={0}
+                        x2={axisGuide.x}
+                        y2={axisGuide.y}
+                        stroke="#0284c7"
+                        strokeWidth="1"
+                        strokeDasharray="3 3"
+                        opacity="0.7"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                      <line
+                        x1={0}
+                        y1={axisGuide.y}
+                        x2={axisGuide.x}
+                        y2={axisGuide.y}
+                        stroke="#0284c7"
+                        strokeWidth="1"
+                        strokeDasharray="3 3"
+                        opacity="0.7"
+                        vectorEffect="non-scaling-stroke"
+                      />
+                      <circle
+                        cx={axisGuide.x}
+                        cy={axisGuide.y}
+                        r={3 / (zoom / 100)}
+                        fill="#0284c7"
+                        stroke="#ffffff"
+                        strokeWidth={1.5 / (zoom / 100)}
+                      />
+                    </g>
+                  )}
+
+                  {/* Živý náhled vlastního mnohoúhelníku kresleného po bodech */}
+                  {activeTool === 'polygon' &&
+                    styleConfig.polygonMode === 'custom' &&
+                    customPolyPoints.length > 0 && (
+                      <g pointerEvents="none">
+                        <polyline
+                          points={serializePolygonPoints(
+                            cursorCoords
+                              ? [...customPolyPoints, cursorCoords]
+                              : customPolyPoints
+                          )}
+                          fill={
+                            customPolyPoints.length >= 2 && styleConfig.fillEnabled
+                              ? styleConfig.fill
+                              : 'none'
+                          }
+                          fillOpacity="0.25"
+                          stroke={styleConfig.strokeEnabled ? styleConfig.stroke : '#0284c7'}
+                          strokeWidth={Math.max(1.5, styleConfig.strokeWidth)}
+                          strokeDasharray="4 3"
+                        />
+                        {customPolyPoints.map((pt, idx) => (
+                          <circle
+                            key={`cp-${idx}`}
+                            cx={pt.x}
+                            cy={pt.y}
+                            r={(idx === 0 && customPolyPoints.length >= 3 ? 6 : 4) / (zoom / 100)}
+                            fill={idx === 0 && customPolyPoints.length >= 3 ? '#16a34a' : '#ffffff'}
+                            stroke={idx === 0 && customPolyPoints.length >= 3 ? '#ffffff' : '#0284c7'}
+                            strokeWidth={2 / (zoom / 100)}
+                          />
+                        ))}
+                      </g>
+                    )}
+
+                  {/* Živý náhled právě taženého tvaru (včetně pravidelného mnohoúhelníku) */}
+                  {dragState?.kind === 'draw' && (
+                    <g pointerEvents="none" opacity={0.75}>
+                      {dragState.tool === 'rect' && (
+                        <rect
+                          x={Math.min(dragState.startX, dragState.currentX)}
+                          y={Math.min(dragState.startY, dragState.currentY)}
+                          width={Math.abs(dragState.currentX - dragState.startX)}
+                          height={Math.abs(dragState.currentY - dragState.startY)}
+                          fill={styleConfig.fillEnabled ? styleConfig.fill : 'none'}
+                          stroke={styleConfig.strokeEnabled ? styleConfig.stroke : '#0284c7'}
+                          strokeWidth={Math.max(1, styleConfig.strokeWidth)}
+                          strokeDasharray="4 3"
+                        />
+                      )}
+                      {dragState.tool === 'circle' && (
+                        <circle
+                          cx={dragState.startX}
+                          cy={dragState.startY}
+                          r={Math.max(
+                            4,
+                            maybeSnap(
+                              Math.hypot(
+                                dragState.currentX - dragState.startX,
+                                dragState.currentY - dragState.startY
+                              )
+                            )
+                          )}
+                          fill={styleConfig.fillEnabled ? styleConfig.fill : 'none'}
+                          stroke={styleConfig.strokeEnabled ? styleConfig.stroke : '#0284c7'}
+                          strokeWidth={Math.max(1, styleConfig.strokeWidth)}
+                          strokeDasharray="4 3"
+                        />
+                      )}
+                      {dragState.tool === 'polygon' && (
+                        <polygon
+                          points={buildRegularPolygonPoints(
+                            dragState.startX,
+                            dragState.startY,
+                            Math.max(
+                              8,
+                              maybeSnap(
+                                Math.hypot(
+                                  dragState.currentX - dragState.startX,
+                                  dragState.currentY - dragState.startY
+                                )
+                              )
+                            ),
+                            styleConfig.polygonSides,
+                            Math.atan2(
+                              dragState.currentY - dragState.startY,
+                              dragState.currentX - dragState.startX
+                            )
+                          )}
+                          fill={styleConfig.fillEnabled ? styleConfig.fill : 'none'}
+                          stroke={styleConfig.strokeEnabled ? styleConfig.stroke : '#0284c7'}
+                          strokeWidth={Math.max(1, styleConfig.strokeWidth)}
+                          strokeDasharray="4 3"
+                        />
+                      )}
+                      {dragState.tool === 'line' && (
+                        <line
+                          x1={dragState.startX}
+                          y1={dragState.startY}
+                          x2={dragState.currentX}
+                          y2={dragState.currentY}
+                          stroke={
+                            styleConfig.strokeEnabled ? styleConfig.stroke : styleConfig.fill
+                          }
+                          strokeWidth={Math.max(2, styleConfig.strokeWidth)}
+                          strokeDasharray="4 3"
+                        />
+                      )}
+                    </g>
+                  )}
+
+                  {/* Inkscape výběrový rámeček a úchyty */}
+                  {selectedShape && selectedBounds && selectedIndex !== null && (
+                    <g>
+                      <rect
+                        x={selectedBounds.x - 2}
+                        y={selectedBounds.y - 2}
+                        width={selectedBounds.width + 4}
+                        height={selectedBounds.height + 4}
+                        fill="none"
+                        stroke="#0f172a"
+                        strokeWidth="1"
                         strokeDasharray="4 3"
+                        vectorEffect="non-scaling-stroke"
+                        pointerEvents="none"
                       />
-                    )}
-                  </g>
-                )}
 
-                {/* Výběrový rámeček a úchyty */}
-                {selectedShape && selectedBounds && selectedIndex !== null && (
-                  <g>
-                    <rect
-                      x={selectedBounds.x - 3}
-                      y={selectedBounds.y - 3}
-                      width={selectedBounds.width + 6}
-                      height={selectedBounds.height + 6}
-                      fill="none"
-                      stroke="#0284c7"
-                      strokeWidth="1.5"
-                      strokeDasharray="4 3"
-                      vectorEffect="non-scaling-stroke"
-                      pointerEvents="none"
-                    />
-
-                    {selectedShape.type === 'rect' && (
-                      <circle
-                        cx={selectedBounds.x + selectedBounds.width}
-                        cy={selectedBounds.y + selectedBounds.height}
-                        r={5 / (zoom / 100)}
-                        fill="#ffffff"
-                        stroke="#0284c7"
-                        strokeWidth={2 / (zoom / 100)}
-                        className="cursor-nwse-resize"
-                        onPointerDown={(e) =>
-                          handlePointerDownHandle(e, 'resize-rect', selectedIndex)
-                        }
-                      />
-                    )}
-
-                    {selectedShape.type === 'circle' && (
-                      <circle
-                        cx={
-                          getNumAttr(selectedShape, 'cx', 0) +
-                          getNumAttr(selectedShape, 'r', 10)
-                        }
-                        cy={getNumAttr(selectedShape, 'cy', 0)}
-                        r={5 / (zoom / 100)}
-                        fill="#ffffff"
-                        stroke="#0284c7"
-                        strokeWidth={2 / (zoom / 100)}
-                        className="cursor-ew-resize"
-                        onPointerDown={(e) =>
-                          handlePointerDownHandle(e, 'resize-circle', selectedIndex)
-                        }
-                      />
-                    )}
-
-                    {selectedShape.type === 'line' && (
-                      <>
+                      {selectedShape.type === 'rect' && (
                         <circle
-                          cx={getNumAttr(selectedShape, 'x1', 0)}
-                          cy={getNumAttr(selectedShape, 'y1', 0)}
+                          cx={selectedBounds.x + selectedBounds.width}
+                          cy={selectedBounds.y + selectedBounds.height}
                           r={5 / (zoom / 100)}
                           fill="#ffffff"
                           stroke="#0284c7"
                           strokeWidth={2 / (zoom / 100)}
-                          className="cursor-grab"
+                          className="cursor-nwse-resize"
                           onPointerDown={(e) =>
-                            handlePointerDownHandle(e, 'resize-line-1', selectedIndex)
+                            handlePointerDownHandle(e, 'resize-rect', selectedIndex)
                           }
                         />
+                      )}
+
+                      {(selectedShape.type === 'polygon' ||
+                        selectedShape.type === 'polyline') && (
                         <circle
-                          cx={getNumAttr(selectedShape, 'x2', 0)}
-                          cy={getNumAttr(selectedShape, 'y2', 0)}
+                          cx={selectedBounds.x + selectedBounds.width}
+                          cy={selectedBounds.y + selectedBounds.height}
                           r={5 / (zoom / 100)}
                           fill="#ffffff"
                           stroke="#0284c7"
                           strokeWidth={2 / (zoom / 100)}
-                          className="cursor-grab"
+                          className="cursor-nwse-resize"
                           onPointerDown={(e) =>
-                            handlePointerDownHandle(e, 'resize-line-2', selectedIndex)
+                            handlePointerDownHandle(e, 'resize-polygon', selectedIndex)
                           }
                         />
-                      </>
-                    )}
-                  </g>
-                )}
-              </svg>
+                      )}
+
+                      {selectedShape.type === 'circle' && (
+                        <circle
+                          cx={
+                            getNumAttr(selectedShape, 'cx', 0) +
+                            getNumAttr(selectedShape, 'r', 10)
+                          }
+                          cy={getNumAttr(selectedShape, 'cy', 0)}
+                          r={5 / (zoom / 100)}
+                          fill="#ffffff"
+                          stroke="#0284c7"
+                          strokeWidth={2 / (zoom / 100)}
+                          className="cursor-ew-resize"
+                          onPointerDown={(e) =>
+                            handlePointerDownHandle(e, 'resize-circle', selectedIndex)
+                          }
+                        />
+                      )}
+
+                      {selectedShape.type === 'line' && (
+                        <>
+                          <circle
+                            cx={getNumAttr(selectedShape, 'x1', 0)}
+                            cy={getNumAttr(selectedShape, 'y1', 0)}
+                            r={5 / (zoom / 100)}
+                            fill="#ffffff"
+                            stroke="#0284c7"
+                            strokeWidth={2 / (zoom / 100)}
+                            className="cursor-grab"
+                            onPointerDown={(e) =>
+                              handlePointerDownHandle(e, 'resize-line-1', selectedIndex)
+                            }
+                          />
+                          <circle
+                            cx={getNumAttr(selectedShape, 'x2', 0)}
+                            cy={getNumAttr(selectedShape, 'y2', 0)}
+                            r={5 / (zoom / 100)}
+                            fill="#ffffff"
+                            stroke="#0284c7"
+                            strokeWidth={2 / (zoom / 100)}
+                            className="cursor-grab"
+                            onPointerDown={(e) =>
+                              handlePointerDownHandle(e, 'resize-line-2', selectedIndex)
+                            }
+                          />
+                        </>
+                      )}
+                    </g>
+                  )}
+                </svg>
+              </div>
             </div>
           </div>
         </div>
       </div>
-
-      {/* Čistý spodní řádek se souřadnicemi */}
-      <div className="px-4 py-2 border-t border-slate-100 bg-white flex items-center justify-between gap-2 text-xs text-slate-500">
-        <span className="font-mono tabular-nums">
-          {cursorCoords ? `x: ${cursorCoords.x}  y: ${cursorCoords.y}` : `Plátno ${viewBoxWidth} × ${viewBoxHeight}`}
-        </span>
-        <span className="truncate">
-          {selectedShape
-            ? `${getShapeCzechName(selectedShape)} · řádek ${selectedShape.lineIndex + 1}`
-            : activeTool === 'select'
-            ? 'Kliknutím vyber a posuň tvar'
-            : activeTool === 'text'
-            ? 'Klikni na plátno pro text'
-            : 'Táhni po plátně pro nakreslení'}
-        </span>
-      </div>
-    </section>
+    </div>
   );
 };

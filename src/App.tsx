@@ -1,21 +1,27 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { AnimatePresence } from 'framer-motion';
+import { BottomPaletteBar } from './components/BottomPaletteBar';
 import { CanvasWorkspace } from './components/CanvasWorkspace';
 import { CodeEditorPanel } from './components/CodeEditorPanel';
+import { ContextualInspector } from './components/ContextualInspector';
 import { HeaderBar } from './components/HeaderBar';
 import { PrintReport } from './components/PrintReport';
-import { ToolsLayersPanel } from './components/ToolsLayersPanel';
 import { STARTER_SVG_CODE } from './data/presets';
-import { ParseError, StyleConfig, SvgShape, ToolType } from './types/svg';
+import { ParseError, StyleConfig, SvgShape, SvgTemplate, ToolType } from './types/svg';
 import {
   CANVAS_HEIGHT,
   CANVAS_WIDTH,
   getNumAttr,
+  getShapeBounds,
   parseSvgCode,
+  scalePolygonShape,
+  serializePolygonPoints,
   serializeSvg,
+  translateShape,
 } from './utils/svgParser';
 
 const STORAGE_CODE_KEY = 'vektorova_laborator_svg_code_v1';
+const ZOOM_STEPS = [100, 150, 200, 300, 400, 600, 800];
 
 const DEFAULT_STYLE: StyleConfig = {
   fill: '#38bdf8',
@@ -24,11 +30,10 @@ const DEFAULT_STYLE: StyleConfig = {
   strokeEnabled: true,
   strokeWidth: 2,
   fontSize: 20,
+  polygonSides: 5,
+  polygonMode: 'regular',
 };
 
-/**
- * Načte uložený SVG kód z localStorage nebo použije výchozí startovací obrázek.
- */
 const loadInitialCode = (): string => {
   try {
     const saved = localStorage.getItem(STORAGE_CODE_KEY);
@@ -42,9 +47,6 @@ const loadInitialCode = (): string => {
   return STARTER_SVG_CODE;
 };
 
-/**
- * Převede barevnou hodnotu z SVG na platný HEX pro výběr barvy.
- */
 const normalizeHexOrFallback = (value: string | undefined, fallback: string): string => {
   if (!value) return fallback;
   const trimmed = value.trim();
@@ -66,6 +68,16 @@ export default function App() {
   const [activeTool, setActiveTool] = useState<ToolType>('select');
   const [styleConfig, setStyleConfig] = useState<StyleConfig>(DEFAULT_STYLE);
 
+  const [zoom, setZoom] = useState<number>(100);
+  const [showGrid, setShowGrid] = useState<boolean>(true);
+  const [snapToGrid, setSnapToGrid] = useState<boolean>(true);
+  const [cursorCoords, setCursorCoords] = useState<{ x: number; y: number } | null>(
+    null
+  );
+  const [customPolyPoints, setCustomPolyPoints] = useState<
+    Array<{ x: number; y: number }>
+  >([]);
+
   const [code, setCode] = useState<string>(initialCode);
   const [lastValidCode, setLastValidCode] = useState<string>(initialCode);
   const [shapes, setShapes] = useState<SvgShape[]>(initialParsed.shapes);
@@ -79,9 +91,28 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_CODE_KEY, lastValidCode);
     } catch {
-      // Ignorujeme případné omezení úložiště
+      // Ignorujeme omezení úložiště
     }
   }, [lastValidCode]);
+
+  const handleSelectTool = useCallback((tool: ToolType) => {
+    setActiveTool(tool);
+    if (tool !== 'polygon') {
+      setCustomPolyPoints([]);
+    }
+  }, []);
+
+  const stepZoom = useCallback((dir: 'in' | 'out') => {
+    setZoom((prev) => {
+      const idx = ZOOM_STEPS.findIndex((z) => z >= prev);
+      if (dir === 'in') {
+        const nextIdx = Math.min(ZOOM_STEPS.length - 1, (idx === -1 ? 0 : idx) + 1);
+        return ZOOM_STEPS[nextIdx];
+      }
+      const prevIdx = Math.max(0, (idx === -1 ? ZOOM_STEPS.length - 1 : idx) - 1);
+      return ZOOM_STEPS[prevIdx];
+    });
+  }, []);
 
   const pushHistorySnapshot = useCallback((snapshotCode: string) => {
     setHistory((prev) => {
@@ -114,6 +145,39 @@ export default function App() {
     [lastValidCode, pushHistorySnapshot, viewBox.height, viewBox.width]
   );
 
+  /**
+   * Uzavře rozkreslený vlastní mnohoúhelník a vloží ho jako prvek <polygon points="..." />.
+   */
+  const handleFinishCustomPolygon = useCallback(() => {
+    if (customPolyPoints.length < 3) return;
+    const strokeAttr = styleConfig.strokeEnabled ? styleConfig.stroke : 'none';
+    const strokeW = styleConfig.strokeEnabled
+      ? String(Math.max(1, styleConfig.strokeWidth))
+      : '0';
+    const fillAttr = styleConfig.fillEnabled ? styleConfig.fill : 'none';
+
+    const newPoly: SvgShape = {
+      id: `polygon-${Date.now()}`,
+      type: 'polygon',
+      attrs: {
+        points: serializePolygonPoints(customPolyPoints),
+        fill: fillAttr,
+        ...(styleConfig.strokeEnabled
+          ? { stroke: strokeAttr, 'stroke-width': strokeW }
+          : {}),
+      },
+      lineIndex: shapes.length + 1,
+      endLineIndex: shapes.length + 1,
+    };
+
+    const nextShapes = [...shapes, newPoly];
+    applyShapesUpdate(nextShapes, {
+      recordHistory: true,
+      selectIndex: nextShapes.length - 1,
+    });
+    setCustomPolyPoints([]);
+  }, [applyShapesUpdate, customPolyPoints, shapes, styleConfig]);
+
   const handleCodeChange = useCallback(
     (newCode: string) => {
       setCode(newCode);
@@ -145,6 +209,7 @@ export default function App() {
         const hasFill = s.attrs.fill !== undefined && s.attrs.fill !== 'none';
         const hasStroke = s.attrs.stroke !== undefined && s.attrs.stroke !== 'none';
         setStyleConfig((prev) => ({
+          ...prev,
           fill: normalizeHexOrFallback(s.attrs.fill, prev.fill),
           fillEnabled: s.type === 'line' ? prev.fillEnabled : hasFill,
           stroke: normalizeHexOrFallback(s.attrs.stroke, prev.stroke),
@@ -162,7 +227,21 @@ export default function App() {
       const nextStyle = { ...styleConfig, ...patch };
       setStyleConfig(nextStyle);
 
+      if ('polygonMode' in patch && patch.polygonMode === 'regular') {
+        setCustomPolyPoints([]);
+      }
+
       if (selectedIndex === null || !shapes[selectedIndex]) return;
+
+      const touchesVisual =
+        'fill' in patch ||
+        'fillEnabled' in patch ||
+        'stroke' in patch ||
+        'strokeEnabled' in patch ||
+        'strokeWidth' in patch ||
+        'fontSize' in patch;
+
+      if (!touchesVisual) return;
 
       const updatedShapes = shapes.map((shape, idx) => {
         if (idx !== selectedIndex) return shape;
@@ -195,6 +274,47 @@ export default function App() {
       applyShapesUpdate(updatedShapes, { recordHistory: true });
     },
     [applyShapesUpdate, selectedIndex, shapes, styleConfig]
+  );
+
+  const handleUpdateShapeAttr = useCallback(
+    (attr: string, value: string) => {
+      if (selectedIndex === null || !shapes[selectedIndex]) return;
+      const updatedShapes = shapes.map((shape, idx) =>
+        idx === selectedIndex
+          ? { ...shape, attrs: { ...shape.attrs, [attr]: value } }
+          : shape
+      );
+      applyShapesUpdate(updatedShapes, { recordHistory: true });
+    },
+    [applyShapesUpdate, selectedIndex, shapes]
+  );
+
+  const handleUpdatePolygonBox = useCallback(
+    (patch: { x?: number; y?: number; width?: number; height?: number }) => {
+      if (selectedIndex === null || !shapes[selectedIndex]) return;
+      const target = shapes[selectedIndex];
+      if (target.type !== 'polygon' && target.type !== 'polyline') return;
+
+      const b = getShapeBounds(target);
+      let updated = target;
+      if (patch.x !== undefined || patch.y !== undefined) {
+        const dx = (patch.x ?? b.x) - b.x;
+        const dy = (patch.y ?? b.y) - b.y;
+        updated = translateShape(target, dx, dy);
+      } else if (patch.width !== undefined || patch.height !== undefined) {
+        updated = scalePolygonShape(
+          target,
+          patch.width ?? b.width,
+          patch.height ?? b.height
+        );
+      }
+
+      applyShapesUpdate(
+        shapes.map((s, idx) => (idx === selectedIndex ? updated : s)),
+        { recordHistory: true }
+      );
+    },
+    [applyShapesUpdate, selectedIndex, shapes]
   );
 
   const handleUpdateSelectedText = useCallback(
@@ -256,20 +376,20 @@ export default function App() {
     });
   }, []);
 
-  const handleClearCanvas = useCallback(() => {
-    applyShapesUpdate([], { recordHistory: true, selectIndex: null });
-  }, [applyShapesUpdate]);
-
-  const handleResetStarter = useCallback(() => {
-    pushHistorySnapshot(lastValidCode);
-    const parsed = parseSvgCode(STARTER_SVG_CODE);
-    setCode(STARTER_SVG_CODE);
-    setLastValidCode(STARTER_SVG_CODE);
-    setShapes(parsed.shapes);
-    setViewBox({ width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
-    setParseError(null);
-    setSelectedIndex(null);
-  }, [lastValidCode, pushHistorySnapshot]);
+  const handleApplyTemplate = useCallback(
+    (template: SvgTemplate) => {
+      pushHistorySnapshot(lastValidCode);
+      const parsed = parseSvgCode(template.code);
+      setCode(template.code);
+      setLastValidCode(template.code);
+      setShapes(parsed.shapes);
+      setViewBox({ width: CANVAS_WIDTH, height: CANVAS_HEIGHT });
+      setParseError(null);
+      setSelectedIndex(null);
+      setCustomPolyPoints([]);
+    },
+    [lastValidCode, pushHistorySnapshot]
+  );
 
   const handleRevertToLastValid = useCallback(() => {
     setCode(lastValidCode);
@@ -294,6 +414,7 @@ export default function App() {
     window.print();
   }, []);
 
+  // Klávesové zkratky nástrojů (V, R, C, P, L, T), Enter pro dokončení polygonu, Escape, Delete, Ctrl+Z
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -305,24 +426,60 @@ export default function App() {
 
       if (isEditingText) return;
 
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+      const key = e.key.toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && key === 'z') {
         e.preventDefault();
         handleUndo();
-      } else if (
-        (e.key === 'Delete' || e.key === 'Backspace') &&
-        selectedIndex !== null
-      ) {
+        return;
+      }
+
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+
+      if (e.key === 'Enter' && customPolyPoints.length >= 3) {
+        e.preventDefault();
+        handleFinishCustomPolygon();
+      } else if (e.key === 'Escape') {
+        if (customPolyPoints.length > 0) {
+          setCustomPolyPoints([]);
+        } else {
+          setSelectedIndex(null);
+          handleSelectTool('select');
+        }
+      } else if ((e.key === 'Delete' || e.key === 'Backspace') && selectedIndex !== null) {
         e.preventDefault();
         handleDeleteShape(selectedIndex);
+      } else if (key === 'v') {
+        handleSelectTool('select');
+      } else if (key === 'r') {
+        handleSelectTool('rect');
+      } else if (key === 'c') {
+        handleSelectTool('circle');
+      } else if (key === 'p') {
+        handleSelectTool('polygon');
+      } else if (key === 'l') {
+        handleSelectTool('line');
+      } else if (key === 't') {
+        handleSelectTool('text');
       }
     };
 
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [handleDeleteShape, handleUndo, selectedIndex]);
+  }, [
+    customPolyPoints.length,
+    handleDeleteShape,
+    handleFinishCustomPolygon,
+    handleSelectTool,
+    handleUndo,
+    selectedIndex,
+  ]);
+
+  const selectedShape =
+    selectedIndex !== null && shapes[selectedIndex] ? shapes[selectedIndex] : null;
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900 flex flex-col">
+    <div className="h-screen flex flex-col bg-slate-100 text-slate-900 overflow-hidden">
+      {/* 1. Horní lišta */}
       <HeaderBar
         isCodeOpen={isCodeOpen}
         onToggleCode={() => setIsCodeOpen((open) => !open)}
@@ -330,60 +487,84 @@ export default function App() {
         onPrint={handlePrint}
       />
 
-      <main className="no-print flex-1 max-w-[1520px] w-full mx-auto px-4 sm:px-6 py-5">
-        <div
-          className={`grid grid-cols-1 gap-4 items-stretch ${
-            isCodeOpen
-              ? 'lg:grid-cols-[232px_minmax(0,1.25fr)_minmax(340px,1fr)]'
-              : 'lg:grid-cols-[232px_minmax(0,1fr)]'
-          }`}
-        >
-          <ToolsLayersPanel
-            activeTool={activeTool}
-            onSelectTool={setActiveTool}
-            styleConfig={styleConfig}
-            onStyleChange={handleStyleChange}
-            shapes={shapes}
-            selectedIndex={selectedIndex}
-            onSelectShape={handleSelectShape}
-            onMoveLayer={handleMoveLayer}
-            onDeleteShape={handleDeleteShape}
-            onUpdateSelectedText={handleUpdateSelectedText}
-          />
+      {/* 2. Inkscape lišta parametrů nástroje a vybraného tvaru (X, Y, W, H, Polygon, Šablony, Vrstvy) */}
+      <ContextualInspector
+        activeTool={activeTool}
+        styleConfig={styleConfig}
+        onStyleChange={handleStyleChange}
+        shapes={shapes}
+        selectedShape={selectedShape}
+        selectedIndex={selectedIndex}
+        onSelectShape={handleSelectShape}
+        onUpdateShapeAttr={handleUpdateShapeAttr}
+        onUpdatePolygonBox={handleUpdatePolygonBox}
+        onUpdateSelectedText={handleUpdateSelectedText}
+        onMoveLayer={handleMoveLayer}
+        onDeleteShape={handleDeleteShape}
+        customPolyPointCount={customPolyPoints.length}
+        onFinishCustomPolygon={handleFinishCustomPolygon}
+        onCancelCustomPolygon={() => setCustomPolyPoints([])}
+        showGrid={showGrid}
+        onToggleGrid={() => setShowGrid((g) => !g)}
+        snapToGrid={snapToGrid}
+        onToggleSnap={() => setSnapToGrid((s) => !s)}
+        canUndo={history.length > 0}
+        onUndo={handleUndo}
+        onApplyTemplate={handleApplyTemplate}
+      />
 
-          <CanvasWorkspace
-            shapes={shapes}
-            viewBoxWidth={viewBox.width}
-            viewBoxHeight={viewBox.height}
-            activeTool={activeTool}
-            styleConfig={styleConfig}
-            selectedIndex={selectedIndex}
-            onSelectShape={handleSelectShape}
-            onShapesChange={applyShapesUpdate}
-            onCommitHistorySnapshot={() => pushHistorySnapshot(lastValidCode)}
-            canUndo={history.length > 0}
-            onUndo={handleUndo}
-            onClearCanvas={handleClearCanvas}
-            onResetStarter={handleResetStarter}
-          />
+      {/* 3. Hlavní plocha: Levá lišta nástrojů + Plátno s pravítky + Zavíratelný pravý SVG panel */}
+      <main className="no-print flex-1 flex flex-col lg:flex-row min-h-0 overflow-hidden">
+        <CanvasWorkspace
+          shapes={shapes}
+          viewBoxWidth={viewBox.width}
+          viewBoxHeight={viewBox.height}
+          activeTool={activeTool}
+          onSelectTool={handleSelectTool}
+          styleConfig={styleConfig}
+          selectedIndex={selectedIndex}
+          onSelectShape={handleSelectShape}
+          onShapesChange={applyShapesUpdate}
+          onCommitHistorySnapshot={() => pushHistorySnapshot(lastValidCode)}
+          zoom={zoom}
+          showGrid={showGrid}
+          snapToGrid={snapToGrid}
+          cursorCoords={cursorCoords}
+          onCursorCoordsChange={setCursorCoords}
+          customPolyPoints={customPolyPoints}
+          onCustomPolyPointsChange={setCustomPolyPoints}
+          onFinishCustomPolygon={handleFinishCustomPolygon}
+        />
 
-          <AnimatePresence initial={false}>
-            {isCodeOpen && (
-              <CodeEditorPanel
-                code={code}
-                onCodeChange={handleCodeChange}
-                shapes={shapes}
-                selectedIndex={selectedIndex}
-                onSelectShape={handleSelectShape}
-                parseError={parseError}
-                onRevertToLastValid={handleRevertToLastValid}
-                onClose={() => setIsCodeOpen(false)}
-              />
-            )}
-          </AnimatePresence>
-        </div>
+        <AnimatePresence initial={false}>
+          {isCodeOpen && (
+            <CodeEditorPanel
+              code={code}
+              onCodeChange={handleCodeChange}
+              shapes={shapes}
+              selectedIndex={selectedIndex}
+              onSelectShape={handleSelectShape}
+              parseError={parseError}
+              onRevertToLastValid={handleRevertToLastValid}
+              onClose={() => setIsCodeOpen(false)}
+            />
+          )}
+        </AnimatePresence>
       </main>
 
+      {/* 4. Spodní Inkscape paleta barev + stavový řádek (Výplň/Obrys | Tip | X, Y, Z) */}
+      <BottomPaletteBar
+        styleConfig={styleConfig}
+        onStyleChange={handleStyleChange}
+        activeTool={activeTool}
+        customPolyPointCount={customPolyPoints.length}
+        cursorCoords={cursorCoords}
+        zoom={zoom}
+        onStepZoom={stepZoom}
+        onResetZoom={() => setZoom(100)}
+      />
+
+      {/* Tisková sestava */}
       <PrintReport
         shapes={shapes}
         validSvgCode={lastValidCode}

@@ -23,7 +23,9 @@ export interface SvgShape {
   endLineIndex: number;
 }
 
-export type ToolType = 'select' | 'line' | 'rect' | 'circle' | 'text';
+export type ToolType = 'select' | 'rect' | 'circle' | 'polygon' | 'line' | 'text';
+
+export type PolygonMode = 'regular' | 'custom';
 
 export interface StyleConfig {
   fill: string;
@@ -32,6 +34,8 @@ export interface StyleConfig {
   strokeEnabled: boolean;
   strokeWidth: number;
   fontSize: number;
+  polygonSides: number;
+  polygonMode: PolygonMode;
 }
 
 export interface ParseError {
@@ -55,4 +59,11 @@ export interface CheatSheetItem {
   usedIn: string;
   description: string;
   example: string;
+}
+
+export interface SvgTemplate {
+  id: string;
+  name: string;
+  description: string;
+  code: string;
 }

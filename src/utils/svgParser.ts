@@ -524,6 +524,53 @@ export const getShapeCzechName = (shape: SvgShape): string => {
 };
 
 /**
+ * Rozparsuje atribut points (např. "170,100 200,45 230,100") na pole bodů { x, y }.
+ */
+export const parsePolygonPoints = (raw: string | undefined): Array<{ x: number; y: number }> => {
+  if (!raw) return [];
+  const nums = raw
+    .trim()
+    .split(/[\s,]+/)
+    .map(Number)
+    .filter(Number.isFinite);
+  const pts: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i < nums.length - 1; i += 2) {
+    pts.push({ x: nums[i], y: nums[i + 1] });
+  }
+  return pts;
+};
+
+/**
+ * Převede pole bodů na čistý SVG atribut points.
+ */
+export const serializePolygonPoints = (
+  points: Array<{ x: number; y: number }>
+): string => points.map((p) => `${formatNum(p.x)},${formatNum(p.y)}`).join(' ');
+
+/**
+ * Vygeneruje body pravidelného mnohoúhelníku se zadaným středem, poloměrem a počtem vrcholů.
+ */
+export const buildRegularPolygonPoints = (
+  cx: number,
+  cy: number,
+  radius: number,
+  sides: number,
+  startAngleRad = -Math.PI / 2
+): string => {
+  const safeSides = Math.max(3, Math.min(12, Math.round(sides)));
+  const safeRadius = Math.max(4, radius);
+  const pts: Array<{ x: number; y: number }> = [];
+  for (let i = 0; i < safeSides; i++) {
+    const angle = startAngleRad + (i * 2 * Math.PI) / safeSides;
+    pts.push({
+      x: Math.round(cx + safeRadius * Math.cos(angle)),
+      y: Math.round(cy + safeRadius * Math.sin(angle)),
+    });
+  }
+  return serializePolygonPoints(pts);
+};
+
+/**
  * Spočítá ohraničující obdélník (bounding box) tvaru pro zobrazení výběrového rámečku.
  */
 export const getShapeBounds = (
@@ -560,6 +607,22 @@ export const getShapeBounds = (
       y: Math.min(y1, y2),
       width: Math.max(Math.abs(x2 - x1), 4),
       height: Math.max(Math.abs(y2 - y1), 4),
+    };
+  }
+  if (shape.type === 'polygon' || shape.type === 'polyline') {
+    const pts = parsePolygonPoints(shape.attrs.points);
+    if (pts.length === 0) return { x: 0, y: 0, width: 40, height: 40 };
+    const xs = pts.map((p) => p.x);
+    const ys = pts.map((p) => p.y);
+    const minX = Math.min(...xs);
+    const maxX = Math.max(...xs);
+    const minY = Math.min(...ys);
+    const maxY = Math.max(...ys);
+    return {
+      x: minX,
+      y: minY,
+      width: Math.max(maxX - minX, 4),
+      height: Math.max(maxY - minY, 4),
     };
   }
   if (shape.type === 'text') {
@@ -599,7 +662,40 @@ export const translateShape = (
     nextAttrs.y1 = formatNum(getNumAttr(shape, 'y1', 0) + dy);
     nextAttrs.x2 = formatNum(getNumAttr(shape, 'x2', 0) + dx);
     nextAttrs.y2 = formatNum(getNumAttr(shape, 'y2', 0) + dy);
+  } else if (shape.type === 'polygon' || shape.type === 'polyline') {
+    const pts = parsePolygonPoints(shape.attrs.points);
+    if (pts.length > 0) {
+      nextAttrs.points = serializePolygonPoints(
+        pts.map((p) => ({ x: p.x + dx, y: p.y + dy }))
+      );
+    }
   }
 
   return { ...shape, attrs: nextAttrs };
+};
+
+/**
+ * Změní rozměr mnohoúhelníku škálováním z levého horního rohu jeho ohraničujícího rámečku.
+ */
+export const scalePolygonShape = (
+  originShape: SvgShape,
+  targetWidth: number,
+  targetHeight: number
+): SvgShape => {
+  const pts = parsePolygonPoints(originShape.attrs.points);
+  if (pts.length === 0) return originShape;
+  const bounds = getShapeBounds(originShape);
+  const scaleX = Math.max(8, targetWidth) / Math.max(bounds.width, 1);
+  const scaleY = Math.max(8, targetHeight) / Math.max(bounds.height, 1);
+  const scaled = pts.map((p) => ({
+    x: Math.round(bounds.x + (p.x - bounds.x) * scaleX),
+    y: Math.round(bounds.y + (p.y - bounds.y) * scaleY),
+  }));
+  return {
+    ...originShape,
+    attrs: {
+      ...originShape.attrs,
+      points: serializePolygonPoints(scaled),
+    },
+  };
 };
